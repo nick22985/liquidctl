@@ -444,3 +444,25 @@ def test_send_command_raises_on_persistent_nonzero_report_id(commander_core_devi
     commander_core_device.device.write = lambda data: len(data)
     with pytest.raises(ExpectationNotMet):
         commander_core_device._send_command((0x02, 0x13))
+
+
+def test_set_fixed_speed_rewrites_same_duty_after_refresh_interval(commander_core_device, monkeypatch):
+    """The duty-change guard skips a repeated duty, but only for
+    _DUTY_REFRESH_SECS: the device may have reverted to its stored curve."""
+    from liquidctl.driver import commander_core
+
+    now = [1000.0]
+    monkeypatch.setattr(commander_core.time, 'monotonic', lambda: now[0])
+    commander_core_device.device.speeds_mode = (1, 2, 3, 4, 5, 6, 7)
+    commander_core_device.device.fixed_speeds = (8, 9, 10, 11, 12, 13, 14)
+
+    commander_core_device.set_fixed_speed('fan2', 95)
+    commander_core_device.device.fixed_speeds = (8, 9, 10, 11, 12, 13, 14)
+
+    now[0] += commander_core._DUTY_REFRESH_SECS - 1
+    commander_core_device.set_fixed_speed('fan2', 95)
+    assert commander_core_device.device.fixed_speeds == (8, 9, 10, 11, 12, 13, 14)
+
+    now[0] += 1
+    commander_core_device.set_fixed_speed('fan2', 95)
+    assert commander_core_device.device.fixed_speeds == (8, 9, 95, 11, 12, 13, 14)

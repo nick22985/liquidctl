@@ -28,6 +28,7 @@ _INTERFACE_NUMBER = 0
 
 _FAN_COUNT = 6
 _MAX_RESPONSE_RETRIES = 16  # see _send_command
+_DUTY_REFRESH_SECS = 10     # see set_fixed_speed
 
 # Persist LED state across liqctld restarts / fresh device connections.
 # Stored in /run (tmpfs) so it survives service restarts but not reboots.
@@ -183,9 +184,9 @@ class CommanderCore(UsbHidDriver):
         self._anim_lock     = threading.Lock()  # serializes HID access between animation
                                                 # thread and main thread; prevents concurrent
                                                 # reads from stealing each other's responses
-        self._committed_duties = {}           # {channel_index: duty} last written to device;
-                                              # skip redundant writes when coolercontrold
-                                              # re-sends same duty on each poll
+        self._committed_duties = {}           # {channel_index: (duty, monotonic time)} last
+                                              # written to device; skip redundant writes when
+                                              # coolercontrold re-sends same duty on each poll
 
     def initialize(self, **kwargs):
         """Initialize the device and get the fan modes."""
@@ -739,8 +740,15 @@ class CommanderCore(UsbHidDriver):
         # Duty-change guard: skip USB write entirely if every target channel is
         # already at this duty.  coolercontrold re-sends the same duty on every
         # poll when temp is stable — without this guard each poll incurs a USB
-        # round-trip for no effect.
-        if all(self._committed_duties.get(ch) == clamped for ch in channels):
+        # round-trip for no effect.  The guard expires after _DUTY_REFRESH_SECS:
+        # the device drops back to its stored hardware curve after a resume or a
+        # SLEEP from another program, and a stable duty would otherwise never be
+        # written again.
+        now = time.monotonic()
+        if all(ch in self._committed_duties
+               and self._committed_duties[ch][0] == clamped
+               and now - self._committed_duties[ch][1] < _DUTY_REFRESH_SECS
+               for ch in channels):
             return
 
         # fw2.x uses a write-mode endpoint that commits immediately — no SLEEP needed.
@@ -775,7 +783,7 @@ class CommanderCore(UsbHidDriver):
                 self._write_data(fixed_ep, _DATA_TYPE_HW_FIXED_PERCENT, data)
 
         for ch in channels:
-            self._committed_duties[ch] = clamped
+            self._committed_duties[ch] = (clamped, now)
 
     def disconnect(self, **kwargs):
         """Stop animation thread before closing the HID connection."""
